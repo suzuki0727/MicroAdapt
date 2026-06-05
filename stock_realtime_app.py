@@ -46,17 +46,13 @@ def main() -> None:
     st.title("MSwarms Realtime Forecast")
     with st.sidebar:
         output_dir_text = st.text_input("Output directory", str(DEFAULT_OUTPUT_DIR))
-        refresh_seconds = st.number_input("Refresh seconds", min_value=0, max_value=3600, value=15, step=5)
+        refresh_seconds = st.number_input("Refresh seconds", min_value=0, max_value=3600, value=60, step=5)
 
     output_dir = Path(output_dir_text)
     image_path = output_dir / "latest_forecast.png"
     csv_path = output_dir / "latest_forecast.csv"
 
-    top_cols = st.columns(4)
-    top_cols[0].metric("Output", str(output_dir))
-    top_cols[1].metric("Image updated", _mtime_label(image_path))
-    top_cols[2].metric("CSV updated", _mtime_label(csv_path))
-    top_cols[3].metric("Refresh", f"{refresh_seconds}s" if refresh_seconds else "off")
+    st.metric("最終更新日時", _mtime_label(image_path))
 
     if not image_path.exists() and not csv_path.exists():
         st.warning("No forecast output found yet.")

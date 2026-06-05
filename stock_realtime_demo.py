@@ -83,6 +83,8 @@ class StockDataClient:
     def fetch(self) -> pd.DataFrame:
         if self.provider == "yahoo":
             return self._fetch_yahoo()
+        if self.provider == "binance":
+            return self._fetch_binance()
         if self.provider == "alphavantage":
             return self._fetch_alphavantage()
         if self.provider == "demo":
@@ -120,6 +122,51 @@ class StockDataClient:
             }
         )
         return _filter_regular_hours(_clean_ohlcv(df), self.include_prepost)
+
+    def _fetch_binance(self) -> pd.DataFrame:
+        symbol = _to_binance_symbol(self.symbol)
+        interval = _to_binance_interval(self.interval)
+        end_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+        start_ms = end_ms - _range_to_milliseconds(self.data_range)
+        rows = []
+
+        while start_ms < end_ms:
+            params = {
+                "symbol": symbol,
+                "interval": interval,
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "limit": 1000,
+            }
+            url = f"https://data-api.binance.vision/api/v3/klines?{urlencode(params)}"
+            batch = _get_json(url)
+            if isinstance(batch, dict) and "code" in batch:
+                raise RuntimeError(f"Binance klines API error: {batch}")
+            if not batch:
+                break
+            rows.extend(batch)
+            next_start_ms = int(batch[-1][0]) + 1
+            if next_start_ms <= start_ms:
+                break
+            start_ms = next_start_ms
+            if len(batch) < 1000:
+                break
+            time.sleep(0.05)
+
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": pd.to_datetime(int(row[0]), unit="ms", utc=True),
+                    "open": row[1],
+                    "high": row[2],
+                    "low": row[3],
+                    "close": row[4],
+                    "volume": row[5],
+                }
+                for row in rows
+            ]
+        )
+        return _clean_ohlcv(df)
 
     def _fetch_alphavantage(self) -> pd.DataFrame:
         if not self.api_key:
@@ -192,6 +239,38 @@ def _get_json(url: str) -> dict:
         return json.loads(res.read().decode("utf-8"))
 
 
+def _to_binance_symbol(symbol: str) -> str:
+    symbol = symbol.upper().replace("/", "").replace("-", "")
+    if symbol.endswith("USD") and not symbol.endswith("USDT"):
+        symbol = f"{symbol[:-3]}USDT"
+    return symbol
+
+
+def _to_binance_interval(interval: str) -> str:
+    interval = interval.lower()
+    if interval.endswith("min"):
+        interval = interval.replace("min", "m")
+    valid = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
+    if interval not in valid:
+        raise ValueError(f"Unsupported Binance interval: {interval}")
+    return interval
+
+
+def _range_to_milliseconds(data_range: str) -> int:
+    text = data_range.strip().lower()
+    units = {
+        "m": 60 * 1000,
+        "h": 60 * 60 * 1000,
+        "d": 24 * 60 * 60 * 1000,
+        "w": 7 * 24 * 60 * 60 * 1000,
+        "mo": 30 * 24 * 60 * 60 * 1000,
+    }
+    for suffix in ["mo", "w", "d", "h", "m"]:
+        if text.endswith(suffix):
+            return int(float(text[: -len(suffix)]) * units[suffix])
+    raise ValueError(f"Unsupported range format for Binance: {data_range}")
+
+
 def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     for col in ["open", "high", "low", "close", "volume"]:
@@ -260,7 +339,22 @@ def train_mswarms(features: pd.DataFrame, args) -> tuple[MSwarms_CORE, TimeSeque
         msws.params.num_swarms,
         msws.params.model_monads.get("dim_hidden", -1),
     )
-    ts_train = make_time_sequence(train_features, "stock_train")
+    split_idx = len(train_features) // 2
+    if args.no_history_adaptation or split_idx <= msws.params.len_monads:
+        init_features = train_features
+        adapt_features = train_features.iloc[0:0]
+    else:
+        init_features = train_features.iloc[:split_idx]
+        adapt_features = train_features.iloc[split_idx:]
+
+    logger.info(
+        "history_mode=%s initial_bars=%d adaptation_bars=%d",
+        "plain" if args.no_history_adaptation or len(adapt_features) == 0 else "split-adapt",
+        len(init_features),
+        len(adapt_features),
+    )
+
+    ts_train = make_time_sequence(init_features, "stock_train")
     ts_train.generate_multi_scale_seq_X_H(
         num_levels=msws.params.num_levels,
         len_moving_average_H=msws.params.len_moving_average_H,
@@ -270,6 +364,18 @@ def train_mswarms(features: pd.DataFrame, args) -> tuple[MSwarms_CORE, TimeSeque
     msws.monad_set_H = mswarms_core_mod._create_monads_H(msws.params, ts_train)
     msws.segmentation(None, viz=False, savefig=False)
     msws.mscan_train = MSwarms_CORE.MScan(msws.params, ts_train)
+
+    if len(adapt_features) > msws.params.len_monads:
+        ts_adapt = make_time_sequence(adapt_features, "stock_adapt", scaler=ts_train.scaler)
+        ts_adapt.generate_multi_scale_seq_X_H(
+            num_levels=msws.params.num_levels,
+            len_moving_average_H=msws.params.len_moving_average_H,
+            viz=False,
+            fn=str(Path(args.output_dir) / "data_adapt_mscale_H.png"),
+        )
+        msws.mscan_adapt = msws.mswarms_scan(ts_adapt, want_model_update=True)
+        msws.segmentation(None, viz=False, savefig=False)
+
     return msws, ts_train
 
 
@@ -577,10 +683,10 @@ def parse_args(argv: Optional[list[str]] = None):
     parser = argparse.ArgumentParser(description="Realtime stock forecast demo using MSwarms.")
     parser.add_argument("--symbol", default="BTC-USD", help="Primary symbol used for price forecasting.")
     parser.add_argument("--eth-symbol", default="ETH-USD", help="ETH symbol used for the fourth input feature.")
-    parser.add_argument("--provider", choices=["yahoo", "alphavantage", "demo"], default="yahoo")
+    parser.add_argument("--provider", choices=["yahoo", "binance", "alphavantage", "demo"], default="yahoo")
     parser.add_argument("--api-key", default="", help="Alpha Vantage API key. Defaults to ALPHA_VANTAGE_API_KEY.")
-    parser.add_argument("--interval", default="1m", help="Yahoo: 1m/5m/1d etc. Alpha Vantage: 1min/5min/15min/30min/60min.")
-    parser.add_argument("--range", default="5d", help="Yahoo chart range, e.g. 1d, 5d, 1mo. Ignored by Alpha Vantage.")
+    parser.add_argument("--interval", default="1m", help="Yahoo/Binance: 1m/5m/1d etc. Alpha Vantage: 1min/5min/15min/30min/60min.")
+    parser.add_argument("--range", default="5d", help="Yahoo/Binance chart range, e.g. 1d, 5d, 1mo. Ignored by Alpha Vantage.")
     parser.add_argument("--display-tz", default="America/New_York", help="Timezone used in plot labels. Default is US Eastern time for NASDAQ/NYSE.")
     parser.add_argument("--include-prepost", action="store_true", help="Include pre-market and after-hours bars. Default uses regular US session only.")
     parser.add_argument("--ini", type=Path, default=PKG_DIR / "params_stock_realtime.ini")
@@ -594,6 +700,7 @@ def parse_args(argv: Optional[list[str]] = None):
     parser.add_argument("--backtest-bars", type=int, default=30, help="Number of final bars reserved as actual future in --backtest mode.")
     parser.add_argument("--retrain-every", type=int, default=0, help="Retrain every N updates. 0 means train once.")
     parser.add_argument("--monad-update-every", type=int, default=60, help="Create and swap in one newborn monad every N new-bar updates. 0 disables partial monad updates.")
+    parser.add_argument("--no-history-adaptation", action="store_true", help="Disable split-history adaptation and train initial monads on all training bars.")
     parser.add_argument("--show", action="store_true", help="Show an interactive Matplotlib window.")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args(argv)
