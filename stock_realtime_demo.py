@@ -66,6 +66,10 @@ class ForecastResult:
     latest_timestamp: pd.Timestamp
     topk_idx: np.ndarray
     fitness: np.ndarray
+    regime_scores: np.ndarray
+    current_regime: int
+    queen_ids: list[int]
+    regime_price_forecasts: np.ndarray
     collected_at: pd.Timestamp
     actual_price_future: Optional[np.ndarray] = None
     actual_timestamps: Optional[pd.Series] = None
@@ -423,8 +427,28 @@ def forecast_live_window(msws: MSwarms_CORE, ts_live: TimeSequence) -> ForecastR
     for rank in range(params.num_prediction_topk):
         seq_X_CFP_pred += fitness[rank] * candidates[rank]
 
+    fitness_for_regime = np.zeros(params.num_monads)
+    if np.nansum(fitness) > 0:
+        fitness_for_regime[topk_idx] = fitness
+    else:
+        topk_err = fitness_err[topk_idx]
+        topk_score = 1.0 / (topk_err + 1e-12)
+        fitness_for_regime[topk_idx] = topk_score / np.nansum(topk_score)
+    regime_scores = msws.seg.compute_swarm_Matrix(fitness_for_regime, msws.assign_Matrix)
+    current_regime = int(np.nanargmax(regime_scores)) if len(regime_scores) else -1
+
+    queen_ids = [int(q) for q in msws.queen_id_set]
+    regime_candidates = np.zeros((len(queen_ids), params.len_monads, params.dim_seq_X))
+    for regime_idx, queen_idx in enumerate(queen_ids):
+        for j in range(params.num_levels):
+            monad_set_H_t[queen_idx][j].update(trange_C, seq_X_C_H[j], method="LS", WFIT=params.type_fit)
+            regime_candidates[regime_idx] += monad_set_H_t[queen_idx][j].generate_seq_X_pred(
+                len_seq_X_pred=params.len_monads
+            )
+
     future_scaled = seq_X_CFP_pred[params.len_current_window :]
-    return future_scaled, topk_idx, fitness
+    regime_future_scaled = regime_candidates[:, params.len_current_window :, :]
+    return future_scaled, topk_idx, fitness, regime_scores, current_regime, queen_ids, regime_future_scaled
 
 
 def scaled_forecast_to_prices(future_scaled: np.ndarray, scaler, latest_price: float) -> tuple[np.ndarray, np.ndarray]:
@@ -432,6 +456,16 @@ def scaled_forecast_to_prices(future_scaled: np.ndarray, scaler, latest_price: f
     log_returns = np.nan_to_num(future_features[:, 0], nan=0.0, posinf=0.0, neginf=0.0)
     price_path = latest_price * np.exp(np.cumsum(log_returns))
     return future_features, price_path
+
+
+def scaled_regime_forecasts_to_prices(regime_scaled: np.ndarray, scaler, latest_price: float) -> np.ndarray:
+    if regime_scaled.size == 0:
+        return np.zeros((0, 0))
+    n_regimes, n_steps, n_features = regime_scaled.shape
+    regime_features = scaler.inverse_transform(regime_scaled.reshape(n_regimes * n_steps, n_features))
+    regime_features = regime_features.reshape(n_regimes, n_steps, n_features)
+    log_returns = np.nan_to_num(regime_features[:, :, 0], nan=0.0, posinf=0.0, neginf=0.0)
+    return latest_price * np.exp(np.cumsum(log_returns, axis=1))
 
 
 def maybe_update_monads(
@@ -465,6 +499,23 @@ def maybe_update_monads(
     return True
 
 
+def maybe_refresh_regimes(
+    msws: MSwarms_CORE,
+    frame_idx: int,
+    latest_time: pd.Timestamp,
+    last_bar_time: Optional[pd.Timestamp],
+    args,
+) -> bool:
+    if args.regime_refresh_every <= 0:
+        return False
+    if last_bar_time == latest_time:
+        return False
+    if frame_idx == 0 or frame_idx % args.regime_refresh_every != 0:
+        return False
+    msws.segmentation(None, viz=False, savefig=False)
+    return True
+
+
 
 def render_plot(df: pd.DataFrame, feature_history: pd.DataFrame, result: ForecastResult, args, frame_idx: int) -> Path:
     outdir = Path(args.output_dir)
@@ -473,27 +524,30 @@ def render_plot(df: pd.DataFrame, feature_history: pd.DataFrame, result: Forecas
 
     history = df.tail(args.plot_bars).copy()
     feature_history = feature_history.tail(args.plot_bars).copy()
-    future_x = np.arange(len(history), len(history) + len(result.price_forecast))
+    forecast_x = np.arange(len(history), len(history) + len(result.price_forecast))
+    connected_forecast_x = np.r_[len(history) - 1, forecast_x]
+    connected_price_forecast = np.r_[result.latest_price, result.price_forecast]
     display_tz = args.display_tz
     now_dt = result.latest_timestamp.tz_convert(display_tz)
     now_label = now_dt.strftime("%Y-%m-%d %H:%M %Z")
     collected_label = result.collected_at.tz_convert(display_tz).strftime("%Y-%m-%d %H:%M:%S %Z")
 
     fig, axes = matplotlib.pyplot.subplots(
-        6,
+        7,
         1,
-        figsize=(11, 9),
-        gridspec_kw={"height_ratios": [3, 1, 1, 1, 1, 1.1]},
+        figsize=(11, 10),
+        gridspec_kw={"height_ratios": [3, 1.5, 1, 1, 1, 1, 1.1]},
     )
     ax_price = axes[0]
-    feature_axes = axes[1:5]
-    ax_meta = axes[5]
+    ax_regime = axes[1]
+    feature_axes = axes[2:6]
+    ax_meta = axes[6]
     ax_price.plot(np.arange(len(history)), history["close"], label="close", color="#1f77b4", linewidth=1.8)
-    ax_price.plot(future_x, result.price_forecast, label="MSwarms forecast", color="#d62728", linewidth=2.0)
+    ax_price.plot(connected_forecast_x, connected_price_forecast, label="MSwarms forecast", color="#d62728", linewidth=2.0)
     if result.actual_price_future is not None:
         actual_len = min(len(result.actual_price_future), len(result.price_forecast))
         ax_price.plot(
-            future_x[:actual_len],
+            forecast_x[:actual_len],
             result.actual_price_future[:actual_len],
             label="actual future",
             color="#2ca02c",
@@ -508,11 +562,31 @@ def render_plot(df: pd.DataFrame, feature_history: pd.DataFrame, result: Forecas
     ax_price.legend(loc="upper left")
     ax_price.grid(True, alpha=0.25)
 
+    ax_regime.plot(np.arange(len(history)), history["close"], color="#9aa0a6", linewidth=1.0, alpha=0.55, label="close")
+    for regime_idx, queen_id in enumerate(result.queen_ids):
+        if regime_idx >= len(result.regime_price_forecasts):
+            continue
+        connected_regime_price = np.r_[result.latest_price, result.regime_price_forecasts[regime_idx]]
+        is_current = regime_idx == result.current_regime
+        ax_regime.plot(
+            connected_forecast_x,
+            connected_regime_price,
+            linewidth=2.0 if is_current else 1.2,
+            linestyle="-" if is_current else "--",
+            alpha=0.95 if is_current else 0.55,
+            label=f"regime {regime_idx} queen {queen_id}",
+        )
+    ax_regime.axvline(len(history) - 1, color="#444444", linewidth=0.8, linestyle="--")
+    ax_regime.set_ylabel("Regimes")
+    ax_regime.grid(True, alpha=0.2)
+    ax_regime.legend(loc="upper left", fontsize=8)
+
     x_hist = np.arange(len(feature_history))
     for col_idx, col in enumerate(FEATURE_COLUMNS):
         ax = feature_axes[col_idx]
+        connected_feature_forecast = np.r_[feature_history[col].iloc[-1], result.feature_forecast[:, col_idx]]
         ax.plot(x_hist, feature_history[col], label=col, color="#1f77b4", linewidth=1.2)
-        ax.plot(future_x, result.feature_forecast[:, col_idx], label="forecast", color="#d62728", linewidth=1.4)
+        ax.plot(connected_forecast_x, connected_feature_forecast, label="forecast", color="#d62728", linewidth=1.4)
         ax.axvline(len(history) - 1, color="#444444", linewidth=0.8, linestyle="--")
         ax.set_ylabel(col)
         ax.grid(True, alpha=0.2)
@@ -536,10 +610,11 @@ def render_plot(df: pd.DataFrame, feature_history: pd.DataFrame, result: Forecas
         transform=ax_meta.transAxes,
     )
     session_label = "regular+prepost" if args.include_prepost else "regular"
+    regime_text = np.round(result.regime_scores, 3).tolist()
     ax_meta.text(
         0.01,
         0.25,
-        f"collected_at={collected_label}  session={session_label}  top monads={result.topk_idx.tolist()}  fitness={np.round(result.fitness, 3).tolist()}",
+        f"collected_at={collected_label}  session={session_label}  current_regime={result.current_regime}  regime_scores={regime_text}  queens={result.queen_ids}  top monads={result.topk_idx.tolist()}  fitness={np.round(result.fitness, 3).tolist()}",
         fontsize=9,
         transform=ax_meta.transAxes,
     )
@@ -589,10 +664,18 @@ def run(args) -> None:
     last_bar_time: Optional[pd.Timestamp] = None
 
     for frame_idx in range(args.updates):
-        df = client.fetch()
-        eth_df = eth_client.fetch()
-        collected_at = pd.Timestamp.now(tz="UTC")
-        features, market_df = make_stock_features(df, eth_df)
+        try:
+            df = client.fetch()
+            eth_df = eth_client.fetch()
+            collected_at = pd.Timestamp.now(tz="UTC")
+            features, market_df = make_stock_features(df, eth_df)
+        except Exception as exc:
+            logger.exception("market data fetch failed; retrying after %.1f seconds", args.poll_seconds)
+            if frame_idx < args.updates - 1:
+                time.sleep(args.poll_seconds)
+                continue
+            raise exc
+
         min_bars = args.live_bars + (args.backtest_bars if args.backtest else 0)
         if args.train_bars > 0:
             min_bars += args.train_bars
@@ -618,9 +701,23 @@ def run(args) -> None:
         live_features = visible_features.tail(args.live_bars)
         ts_live = make_time_sequence(live_features, "stock_live", scaler=ts_train.scaler)
         monads_updated = maybe_update_monads(msws, ts_live, frame_idx, latest_time, last_bar_time, args)
-        future_scaled, topk_idx, fitness = forecast_live_window(msws, ts_live)
+        regimes_refreshed = maybe_refresh_regimes(msws, frame_idx, latest_time, last_bar_time, args)
+        (
+            future_scaled,
+            topk_idx,
+            fitness,
+            regime_scores,
+            current_regime,
+            queen_ids,
+            regime_future_scaled,
+        ) = forecast_live_window(msws, ts_live)
         future_features, price_forecast = scaled_forecast_to_prices(
             future_scaled,
+            ts_train.scaler,
+            latest_price=float(visible_df["close"].iloc[-1]),
+        )
+        regime_price_forecasts = scaled_regime_forecasts_to_prices(
+            regime_future_scaled,
             ts_train.scaler,
             latest_price=float(visible_df["close"].iloc[-1]),
         )
@@ -631,6 +728,10 @@ def run(args) -> None:
             latest_timestamp=latest_time,
             topk_idx=topk_idx,
             fitness=fitness,
+            regime_scores=regime_scores,
+            current_regime=current_regime,
+            queen_ids=queen_ids,
+            regime_price_forecasts=regime_price_forecasts,
             collected_at=collected_at,
             actual_price_future=actual_future,
             actual_timestamps=actual_timestamps,
@@ -645,6 +746,8 @@ def run(args) -> None:
         status = "new bar" if last_bar_time != latest_time else "same bar"
         if monads_updated:
             status += ", monad updated"
+        if regimes_refreshed:
+            status += ", regimes refreshed"
         latest_time_label = latest_time.tz_convert(args.display_tz).strftime("%Y-%m-%d %H:%M %Z")
         logger.info(
             "[%s] %s close=%.4f forecast_next=%.4f plot=%s",
@@ -664,6 +767,9 @@ def _write_forecast_csv(path: Path, result: ForecastResult) -> None:
     df = pd.DataFrame(result.feature_forecast, columns=FEATURE_COLUMNS)
     df.insert(0, "step", np.arange(1, len(df) + 1))
     df["price_forecast"] = result.price_forecast
+    df["current_regime"] = result.current_regime
+    for regime_idx, score in enumerate(result.regime_scores):
+        df[f"regime_{regime_idx}_score"] = score
     if result.actual_price_future is not None:
         actual_len = min(len(result.actual_price_future), len(df))
         df["actual_price"] = np.nan
@@ -693,13 +799,14 @@ def parse_args(argv: Optional[list[str]] = None):
     parser.add_argument("--output-dir", type=Path, default=PROJECT_DIR / "demo_output" / "stock_realtime")
     parser.add_argument("--train-bars", type=int, default=0, help="Training bars for initial monads. 0 uses all available past bars before the live window.")
     parser.add_argument("--live-bars", type=int, default=150)
-    parser.add_argument("--plot-bars", type=int, default=150)
+    parser.add_argument("--plot-bars", type=int, default=60)
     parser.add_argument("--poll-seconds", type=float, default=60.0)
     parser.add_argument("--updates", type=int, default=20)
     parser.add_argument("--backtest", action="store_true", help="Hide the last bars and compare forecast against actual future prices.")
     parser.add_argument("--backtest-bars", type=int, default=30, help="Number of final bars reserved as actual future in --backtest mode.")
     parser.add_argument("--retrain-every", type=int, default=0, help="Retrain every N updates. 0 means train once.")
-    parser.add_argument("--monad-update-every", type=int, default=60, help="Create and swap in one newborn monad every N new-bar updates. 0 disables partial monad updates.")
+    parser.add_argument("--monad-update-every", type=int, default=15, help="Create and swap in one newborn monad every N new-bar updates. 0 disables partial monad updates.")
+    parser.add_argument("--regime-refresh-every", type=int, default=30, help="Recompute all regime queens and the monad assignment matrix every N new-bar updates. 0 disables live reclustering.")
     parser.add_argument("--no-history-adaptation", action="store_true", help="Disable split-history adaptation and train initial monads on all training bars.")
     parser.add_argument("--show", action="store_true", help="Show an interactive Matplotlib window.")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -713,6 +820,8 @@ def parse_args(argv: Optional[list[str]] = None):
         raise ValueError("--updates must be positive.")
     if args.monad_update_every < 0:
         raise ValueError("--monad-update-every must be >= 0.")
+    if args.regime_refresh_every < 0:
+        raise ValueError("--regime-refresh-every must be >= 0.")
     if args.backtest_bars <= 0:
         raise ValueError("--backtest-bars must be positive.")
     return args

@@ -22,7 +22,7 @@ class MSwarm_Parameters():
     def __init__(self, fn_ini): 
         #--------------------------------#
         logging.warning(f'load parameters.ini: fn_ini[{fn_ini}]')
-        config = configparser.SafeConfigParser()
+        config = configparser.ConfigParser()
         config.read(fn_ini)
         #--------------------------------#
         # info
@@ -89,7 +89,7 @@ class MSwarm_Parameters():
     def save_params(self, fn_output:str):
         logging.warning(f'save parameters.ini: fn_output[{fn_output}]')
         #--------------------------------#
-        config = configparser.SafeConfigParser()
+        config = configparser.ConfigParser()
         config.add_section("INFO")
         config.set('INFO', 'data_label', self.data_label)
         config.set('INFO', 'dim_seq_X',  str(self.dim_seq_X))
@@ -120,4 +120,3 @@ class MSwarm_Parameters():
         with open(fn_output, "w") as config_file:
             config.write(config_file)
         #--------------------------------#
-

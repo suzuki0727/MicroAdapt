@@ -51,14 +51,20 @@ def main() -> None:
     output_dir = Path(output_dir_text)
     image_path = output_dir / "latest_forecast.png"
     csv_path = output_dir / "latest_forecast.csv"
+    forecast_df = pd.read_csv(csv_path) if csv_path.exists() else None
+    current_regime = "-"
+    if forecast_df is not None and "current_regime" in forecast_df.columns and not forecast_df.empty:
+        current_regime = str(int(forecast_df["current_regime"].iloc[0]))
 
-    st.metric("最終更新日時", _mtime_label(image_path))
+    meta_cols = st.columns(2)
+    meta_cols[0].metric("Last update", _mtime_label(image_path))
+    meta_cols[1].metric("Current regime", current_regime)
 
     if not image_path.exists() and not csv_path.exists():
         st.warning("No forecast output found yet.")
         st.code(
-            "python stock_realtime_demo.py --symbol BTC-USD --eth-symbol ETH-USD --provider yahoo "
-            "--interval 1m --range 5d --include-prepost --updates 9999 --poll-seconds 60"
+            "python stock_realtime_demo.py --provider binance --symbol BTC-USD --eth-symbol ETH-USD "
+            "--interval 1m --range 10d --updates 9999 --poll-seconds 60"
         )
         _autorefresh(int(refresh_seconds))
         return
@@ -66,8 +72,8 @@ def main() -> None:
     if image_path.exists():
         st.image(str(image_path), use_container_width=True)
 
-    if csv_path.exists():
-        df = pd.read_csv(csv_path)
+    if forecast_df is not None:
+        df = forecast_df
         metric_cols = st.columns(3)
         if "price_forecast" in df.columns and not df.empty:
             metric_cols[0].metric("Next price", f"{df['price_forecast'].iloc[0]:.2f}")
